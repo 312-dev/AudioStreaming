@@ -311,7 +311,8 @@ open class AudioPlayer {
                              category: .audioRendering)
             }
             sampleBufferOutput = nil
-            output = RemoteIOAudioOutput(renderProcessor: playerRenderProcessor, audioFormat: outputAudioFormat)
+            output = RemoteIOAudioOutput(renderProcessor: playerRenderProcessor, audioFormat: outputAudioFormat,
+                                         deviceID: normalizedConfiguration.outputDeviceID)
         }
 
         frameFilterProcessor = FrameFilterProcessor(

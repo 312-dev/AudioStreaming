@@ -12,18 +12,22 @@ final class RemoteIOAudioOutput: AudioOutput {
 
     private let renderProcessor: AudioPlayerRenderProcessor
     private let audioFormat: AVAudioFormat
+    /// macOS: the device to play to, nil for the system default output.
+    private let deviceID: UInt32?
 
-    init(renderProcessor: AudioPlayerRenderProcessor, audioFormat: AVAudioFormat) {
+    init(renderProcessor: AudioPlayerRenderProcessor, audioFormat: AVAudioFormat, deviceID: UInt32? = nil) {
         self.renderProcessor = renderProcessor
         self.audioFormat = audioFormat
+        self.deviceID = deviceID
     }
 
     func prepare(onFailure: @escaping (AudioPlayerError) -> Void) {
-        AVAudioUnit.createAudioUnit(with: UnitDescriptions.output) { [weak self] result in
+        AVAudioUnit.createAudioUnit(with: componentDescription) { [weak self] result in
             guard let self = self else { return }
             switch result {
             case let .success(unit):
                 self.unit = unit
+                self.selectDevice(on: unit)
                 self.attachRenderCallback(on: unit)
             case let .failure(error):
                 assertionFailure("couldn't create player unit: \(error)")
@@ -55,6 +59,32 @@ final class RemoteIOAudioOutput: AudioOutput {
 
     func shutdown() {
         unit.auAudioUnit.stopHardware()
+    }
+
+    private var componentDescription: AudioComponentDescription {
+        #if os(macOS)
+        if deviceID != nil { return UnitDescriptions.halOutput }
+        #endif
+        return UnitDescriptions.output
+    }
+
+    /// Points a HAL output unit at `deviceID`. A device that refuses (gone, or not an output)
+    /// leaves the unit on the system default output.
+    private func selectDevice(on unit: AVAudioUnit) {
+        #if os(macOS)
+        guard var device = deviceID else { return }
+        let status = AudioUnitSetProperty(unit.audioUnit,
+                                          kAudioOutputUnitProperty_CurrentDevice,
+                                          kAudioUnitScope_Global,
+                                          0,
+                                          &device,
+                                          UInt32(MemoryLayout<UInt32>.size))
+        if status != noErr {
+            Logger.error("couldn't select output device %@: %@",
+                         category: .audioRendering,
+                         args: String(device), String(status))
+        }
+        #endif
     }
 
     private func attachRenderCallback(on unit: AVAudioUnit) {

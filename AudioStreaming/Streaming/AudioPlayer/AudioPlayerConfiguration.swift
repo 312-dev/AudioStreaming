@@ -54,6 +54,9 @@ public struct AudioPlayerConfiguration: Equatable {
     let assumeEncoderDelay: Bool
     /// Where the audio plays, see `AudioPlayerOutputMode`
     let outputMode: AudioPlayerOutputMode
+    /// macOS only: the CoreAudio device (`AudioDeviceID`) the `.remoteIO` output plays to.
+    /// `nil` follows the system default output. Ignored on iOS and by the `.renderer` output.
+    let outputDeviceID: UInt32?
 
     public static let `default` = AudioPlayerConfiguration(flushQueueOnSeek: false,
                                                            bufferSizeInSeconds: 10,
@@ -63,7 +66,8 @@ public struct AudioPlayerConfiguration: Equatable {
                                                            outputSampleRate: 44100,
                                                            enableLogs: false,
                                                            assumeEncoderDelay: false,
-                                                           outputMode: .remoteIO)
+                                                           outputMode: .remoteIO,
+                                                           outputDeviceID: nil)
     /// Initializes the configuration for the `AudioPlayer`
     ///
     /// Parameters are pre set for convenience
@@ -81,6 +85,8 @@ public struct AudioPlayerConfiguration: Equatable {
     ///   transcode on the fly (Navidrome, Subsonic and the like) or from continuous mixes split into files.
     ///   A stream from another encoder can lose a few milliseconds at its start.
     /// - parameter outputMode: Where the audio plays, see `AudioPlayerOutputMode`
+    /// - parameter outputDeviceID: macOS only: the CoreAudio device the `.remoteIO` output plays to,
+    ///   or `nil` for the system default output
     ///
     public init(flushQueueOnSeek: Bool = true,
                 bufferSizeInSeconds: Double = 10,
@@ -90,7 +96,8 @@ public struct AudioPlayerConfiguration: Equatable {
                 outputSampleRate: Double = 44100,
                 enableLogs: Bool = true,
                 assumeEncoderDelay: Bool = false,
-                outputMode: AudioPlayerOutputMode = .remoteIO)
+                outputMode: AudioPlayerOutputMode = .remoteIO,
+                outputDeviceID: UInt32? = nil)
     {
         self.flushQueueOnSeek = flushQueueOnSeek
         self.bufferSizeInSeconds = bufferSizeInSeconds
@@ -101,6 +108,7 @@ public struct AudioPlayerConfiguration: Equatable {
         self.enableLogs = enableLogs
         self.assumeEncoderDelay = assumeEncoderDelay
         self.outputMode = outputMode
+        self.outputDeviceID = outputDeviceID
         Logger.isEnabled = enableLogs
     }
 
@@ -137,6 +145,7 @@ public struct AudioPlayerConfiguration: Equatable {
                                         outputSampleRate: outputSampleRate,
                                         enableLogs: enableLogs,
                                         assumeEncoderDelay: assumeEncoderDelay,
-                                        outputMode: outputMode)
+                                        outputMode: outputMode,
+                                        outputDeviceID: outputDeviceID)
     }
 }

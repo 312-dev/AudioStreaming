@@ -19,4 +19,13 @@ enum UnitDescriptions {
         desc.componentFlagsMask = 0
         return desc
     }()
+
+    #if os(macOS)
+    /// An output unit that plays to a chosen device rather than following the system default.
+    static let halOutput: AudioComponentDescription = {
+        var desc = output
+        desc.componentSubType = kAudioUnitSubType_HALOutput
+        return desc
+    }()
+    #endif
 }
