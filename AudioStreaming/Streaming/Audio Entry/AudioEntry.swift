@@ -67,7 +67,7 @@ class AudioEntry {
     private var averagePacketByteSize: Double {
         let packets = processedPacketsState
         guard !packets.isEmpty else { return 0 }
-        return Double(packets.sizeTotal / packets.count)
+        return Double(packets.sizeTotal) / Double(packets.count)
     }
 
     private let source: CoreAudioStreamSource

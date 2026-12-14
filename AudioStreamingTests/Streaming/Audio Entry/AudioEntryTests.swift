@@ -46,6 +46,19 @@ class AudioEntryTests: XCTestCase {
 
         XCTAssertEqual(entry.duration(), 0)
     }
+
+    /// The packets of a 192 kbps MP3 are 626 or 627 bytes long. Cut to whole bytes, their average is
+    /// 0.15 percent short, which put a seek late in a song a third of a second off.
+    func test_Bitrate_Uses_The_Exact_Average_Packet_Size() {
+        let entry = audioEntry(length: 4_800_000)
+        entry.packetDuration = 1152 / 44100.0
+        for packet in 0 ..< 1000 {
+            entry.processedPacketsState.sizeTotal += packet % 50 < 47 ? 627 : 626
+            entry.processedPacketsState.count += 1
+        }
+
+        XCTAssertEqual(entry.calculatedBitrate(), 192_000, accuracy: 5)
+    }
 }
 
 private final class FixedLengthSource: CoreAudioStreamSource {
