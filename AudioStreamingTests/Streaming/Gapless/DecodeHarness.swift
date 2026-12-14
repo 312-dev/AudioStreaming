@@ -18,7 +18,12 @@ final class StubAudioSource: CoreAudioStreamSource {
     func close() {}
     func suspend() {}
     func resume() {}
-    func seek(at offset: Int) { position = offset }
+    /// Every offset asked for, each a request to the server for a remote stream
+    private(set) var seeks: [Int] = []
+    func seek(at offset: Int) {
+        position = offset
+        seeks.append(offset)
+    }
 }
 
 /// The fixtures in `Streaming/Gapless/fixtures`, see `make-fixtures.sh` there.
@@ -107,6 +112,8 @@ final class DecodeHarness {
     private var errors: [AudioPlayerError] = []
     /// The entry of the last fixture decoded
     private(set) var lastEntry: AudioEntry?
+    /// The offsets the last fixture's source was asked for
+    private(set) var lastSeeks: [Int] = []
 
     /// - parameter bufferSeconds: Size of the ring buffer; a small one makes the decoder wait for space often.
     /// - parameter consumeFramesPerPass: Frames the consumer takes per pass, like one render slice.
@@ -164,9 +171,10 @@ final class DecodeHarness {
             var pendingSeek = fixture.name == names.first ? seek : nil
             while offset < fixture.data.count {
                 let chunk = fixture.data.subdata(in: offset ..< min(offset + chunkSize, fixture.data.count))
+                let seeks = source.seeks.count
                 let status = processor.parseFileStreamBytes(data: chunk)
                 XCTAssertEqual(status, noErr, "parse failed for \(fixture.name) at \(offset)")
-                offset += chunkSize
+                offset = source.seeks.count > seeks ? source.position : offset + chunkSize
                 if let request = pendingSeek, offset >= request.afterBytes {
                     pendingSeek = nil
                     let parsed = offset
@@ -175,6 +183,7 @@ final class DecodeHarness {
                 }
             }
             endOfStream()
+            lastSeeks = source.seeks
         }
         processor.closeFileStreamIfNeeded()
 

@@ -44,6 +44,7 @@ class SeekWhilePausedTests: XCTestCase {
         let url = try makeToneFile(seconds: 8)
         defer { try? FileManager.default.removeItem(at: url) }
         let player = AudioPlayer(configuration: .default.with(outputMode: outputMode))
+        player.volume = 0
         defer { player.stop() }
 
         player.play(url: url)

@@ -52,6 +52,12 @@ struct GaplessTrimmer {
         keepFrom = max(windowStart, Int((Double(plan.targetFrame) * ratio).rounded()))
     }
 
+    /// Decoding resumes at frame `start`: drop the frames before `target`. Both at the stream's sample rate.
+    mutating func seek(toFrame target: Int, decodingFrom start: Int) {
+        position = Int((Double(start) * ratio).rounded())
+        keepFrom = max(windowStart, Int((Double(target) * ratio).rounded()))
+    }
+
     /// Decoding resumes from a position that is not known exactly: stop trimming.
     mutating func lose() {
         position = nil

@@ -15,6 +15,7 @@ final class OutputSampleRateTests: XCTestCase {
     /// A custom source entry uses the player's output rate, not the format passed in
     func testSourceEntriesCountProgressAtTheOutputRate() throws {
         let player = AudioPlayer(configuration: AudioPlayerConfiguration(outputSampleRate: 48000))
+        player.volume = 0
         // the source queue would take the entry off the queue to start reading it
         player.sourceQueue.suspend()
         defer { player.sourceQueue.resume() }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerates the gapless fixtures. Needs macOS (afconvert), ffmpeg and lame.
+# Regenerates the gapless fixtures. Needs macOS (afconvert), ffmpeg, flac, lame and python3.
 #
 # Every file encodes the same 1 s stereo chirp (left 200 Hz rising by 900 Hz/s,
 # right 300 Hz rising by 700 Hz/s, amplitude 0.5), which the tests rebuild in
@@ -46,3 +46,28 @@ afconvert -f m4af -d aac -b 128000 "$work/a.wav" join-a.m4a
 afconvert -f m4af -d aac -b 128000 "$work/b.wav" join-b.m4a
 lame --silent -b 128 "$work/a.wav" join-a.mp3
 lame --silent -b 128 "$work/b.wav" join-b.mp3
+
+# 12 s of noise, mono: quiet and dull for 10 s (a line between random values 16 samples
+# apart), then loud, so that bytes and time run apart. `ExactSeekTests.noise` rebuilds it in code.
+python3 - "$work/noise.wav" <<'PY'
+import struct, sys, wave
+state, frames = 1, bytearray()
+def noise(level):
+    global state
+    state = (state * 1103515245 + 12345) & 0x7FFFFFFF
+    return (state >> 12) % (2 * level + 1) - level
+before, after = 0, noise(300)
+for i in range(12 * 44100):
+    if i < 10 * 44100:
+        value = (before * (16 - i % 16) + after * (i % 16)) >> 4
+        if i % 16 == 15: before, after = after, noise(300)
+    else:
+        value = noise(12000)
+    frames += struct.pack("<h", value)
+with wave.open(sys.argv[1], "wb") as out:
+    out.setnchannels(1); out.setsampwidth(2); out.setframerate(44100); out.writeframes(bytes(frames))
+PY
+flac --silent -f --no-seektable -o noise.flac "$work/noise.wav"
+flac --silent -f -S 2s -o noise-seektable.flac "$work/noise.wav"
+lame --silent -V 5 "$work/noise.wav" noise-vbr.mp3
+lame --silent -V 5 -t "$work/noise.wav" noise-vbr-untagged.mp3

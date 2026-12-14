@@ -32,9 +32,19 @@ class AudioEntry {
         source.length
     }
 
+    /// Whether the audio is read from a file, where reading ahead costs nothing.
+    var isLocalFile: Bool {
+        source is FileAudioSource
+    }
+
     var progress: Double {
         lock.lock(); defer { lock.unlock() }
         return seekTime + (Double(framesState.played) / outputAudioFormat.sampleRate)
+    }
+
+    /// The time playback of the entry started or last resumed at: its progress with no frame played.
+    var startTime: Double {
+        lock.withLock { seekTime }
     }
 
     var framesPlayed: Int {

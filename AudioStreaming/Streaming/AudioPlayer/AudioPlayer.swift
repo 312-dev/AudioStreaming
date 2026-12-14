@@ -107,8 +107,12 @@ open class AudioPlayer {
         if seekRequested {
             return (entry, seekTime)
         }
-        let unheard = sampleBufferOutput?.unheardContentSeconds() ?? 0
-        return (entry, max(0, entry.progress - unheard))
+        guard let sampleBufferOutput else {
+            // Frames count as played when they enter the engine. The time pitch node holds them for its
+            // latency, bypassed or not. Right after a seek that would point before the requested time.
+            return (entry, max(entry.startTime, entry.progress - rateNode.auAudioUnit.latency))
+        }
+        return (entry, max(0, entry.progress - sampleBufferOutput.unheardContentSeconds()))
     }
 
     /// The number of audio frames that have been played

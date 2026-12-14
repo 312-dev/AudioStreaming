@@ -56,9 +56,29 @@ final class AudioFileStreamProcessor {
     // Track if we're processing Ogg Vorbis
     private var isProcessingOggVorbis: Bool = false
 
-    /// Set by `processSeek()` for FLAC streams; the first packet received afterwards is used to
-    /// replace the estimated seek time with the position actually reached.
+    /// Set by `processSeek()` for FLAC streams of unknown length; the first packet received afterwards
+    /// is used to replace the estimated seek time with the position actually reached.
     private var correctSeekTimeFromNextFlacFrame = false
+
+    /// Reads the seek table of the reading entry's stream from its first bytes
+    private var tableReader = StreamTableReader()
+    /// The places known in the reading entry's stream, once it is ready to produce packets
+    private var seekIndex: SeekIndex?
+    /// The place of the next packet, `nil` when unknown: after a seek to an estimated offset
+    private var nextPacket: SeekIndex.Anchor?
+    /// The search for a FLAC frame, until the frame reached is close enough before the one asked for
+    private var flacSeek: FlacSeek?
+    /// The byte offset to continue the search from, once the parser is done with the data it was given
+    private var flacSeekNextByte: Int64?
+    /// Packets before this one are counted and not decoded: the way to a seek's packet from the
+    /// nearest known place
+    private var firstPacketToDecode: Int64 = 0
+    /// The sizes of the packets parsed so far
+    private var packetSizes: ClosedRange<UInt32>?
+
+    /// The most bytes of a remote MP3 with a seek table that are read to count the way to a seek's packet.
+    /// Further away, the table's estimate is used, which can be off by a percent of the song.
+    private static let longestCountedWay: Int64 = 4 << 20
 
     /// The packet table of the reading entry's stream, reported before it is ready to produce packets
     private var packetTable: AudioFilePacketTableInfo?
@@ -102,6 +122,8 @@ final class AudioFileStreamProcessor {
     private var parserByteOffset: Int64 = 0
     /// Set once the parser rejected the trailing data after the audio of an MP4 stream
     private var ignoresTrailingData: Bool = false
+    /// Whether all data from the start of the stream on was passed to the parser, as `tableReader` needs
+    private var isReadingFromStart = false
 
     var isFileStreamOpen: Bool {
         audioFileStream != nil || isProcessingOggVorbis
@@ -143,6 +165,13 @@ final class AudioFileStreamProcessor {
             self.fileHint = fileHint
             parserByteOffset = 0
             ignoresTrailingData = false
+            tableReader = StreamTableReader()
+            seekIndex = nil
+            nextPacket = nil
+            flacSeek = nil
+            flacSeekNextByte = nil
+            firstPacketToDecode = 0
+            packetSizes = nil
             let data = UnsafeMutableRawPointer.from(object: self)
             return AudioFileStreamOpen(data, _propertyListenerProc, _propertyPacketsProc, fileHint, &audioFileStream)
         }
@@ -181,6 +210,8 @@ final class AudioFileStreamProcessor {
         
         guard let stream = audioFileStream else { return 0 }
         guard !ignoresTrailingData else { return noErr }
+        if parserByteOffset == 0 { isReadingFromStart = true }
+        if isReadingFromStart { tableReader.read(data) }
         parserByteOffset += Int64(data.count)
         let flags: AudioFileStreamParseFlags = discontinuous ? .discontinuity : .init()
         let status = data.withUnsafeBytes { buffer -> OSStatus in
@@ -193,6 +224,7 @@ final class AudioFileStreamProcessor {
             ignoresTrailingData = true
             return noErr
         }
+        continueFlacSeek()
         return status
     }
 
@@ -315,7 +347,13 @@ final class AudioFileStreamProcessor {
         readingEntry.lock.unlock()
 
         let bitrate = readingEntry.calculatedBitrate()
+        flacSeek = nil
+        flacSeekNextByte = nil
+        firstPacketToDecode = 0
+        nextPacket = nil
         let exactByteOffset = seekToExactFrame(stream: stream, entry: readingEntry)
+            ?? startFlacSeek(entry: readingEntry)
+            ?? seekByCountingPackets(entry: readingEntry)
         // An exact seek lands on the requested time. Otherwise a FLAC offset is a proportional guess,
         // and the frame reached there tells the actual position.
         correctSeekTimeFromNextFlacFrame = exactByteOffset == nil
@@ -345,6 +383,7 @@ final class AudioFileStreamProcessor {
         readingEntry.reset()
         readingEntry.seek(at: Int(seekByteOffset))
         parserByteOffset = seekByteOffset
+        isReadingFromStart = false
         ignoresTrailingData = false
         rendererContext.waitingForDataAfterSeekFrameCount.write { $0 = 0 }
         playerContext.setInternalState(to: .waitingForDataAfterSeek)
@@ -380,7 +419,175 @@ final class AudioFileStreamProcessor {
         }
         trimmer?.seek(to: plan)
         updateTailTrim(entry: entry)
-        return byteOffset + Int64(entry.audioStreamState.dataOffset)
+        let offset = byteOffset + Int64(entry.audioStreamState.dataOffset)
+        nextPacket = SeekIndex.Anchor(unit: plan.packet, byte: offset)
+        return offset
+    }
+
+    /// Creates the index of the places known in the stream. Called with the entry locked.
+    private func createSeekIndex(entry: AudioEntry) {
+        let format = entry.audioStreamFormat
+        let start = SeekIndex.Anchor(unit: 0, byte: Int64(entry.audioStreamState.dataOffset))
+        guard format.mSampleRate > 0 else { return }
+        if format.mFormatID == kAudioFormatFLAC {
+            var index = SeekIndex(spacing: Int64(format.mSampleRate))
+            index.add(start)
+            for point in tableReader.flacSeekPoints {
+                index.add(SeekIndex.Anchor(unit: point.sample, byte: start.byte + point.offset))
+            }
+            if let total = tableReader.flacTotalSamples, entry.length > 0 {
+                index.add(SeekIndex.Anchor(unit: total, byte: Int64(entry.length)))
+            }
+            seekIndex = index
+        } else if fileType == kAudioFileMP3Type || fileType == kAudioFileAAC_ADTSType, format.mFramesPerPacket > 0 {
+            var index = SeekIndex(spacing: Int64(format.mSampleRate) / Int64(format.mFramesPerPacket))
+            index.add(start)
+            seekIndex = index
+            nextPacket = start
+        }
+    }
+
+    // MARK: FLAC seek
+
+    /// Starts the search for the frame of the requested time.
+    ///
+    /// - Returns: The byte offset to read from, or `nil` when the stream isn't FLAC or its length is unknown.
+    private func startFlacSeek(entry: AudioEntry) -> Int64? {
+        let format = entry.audioStreamFormat
+        guard format.mFormatID == kAudioFormatFLAC, trimmer != nil,
+              let index = seekIndex, index.anchors.count > 1
+        else { return nil }
+        let requested = Int64((entry.seekRequest.time * format.mSampleRate).rounded())
+        let target = tableReader.flacTotalSamples.map { min(requested, $0 - 1) } ?? requested
+        guard target >= 0,
+              let byte = nextFlacSeekByte(for: target, index: index, entry: entry)
+        else { return nil }
+        flacSeek = FlacSeek(target: target, byte: byte)
+        return byte
+    }
+
+    /// Where the search reads next. Never in the last bytes of the stream, which may end before a whole
+    /// frame is read.
+    private func nextFlacSeekByte(for target: Int64, index: SeekIndex, entry: AudioEntry) -> Int64? {
+        let rate = entry.audioStreamFormat.mSampleRate
+        guard let before = index.anchorBefore(target),
+              let byte = index.nextByte(for: target,
+                                        lead: Int64(FlacSeek.leadSeconds * rate),
+                                        reach: Int64(FlacSeek.reachSeconds * rate))
+        else { return nil }
+        let lastStart = Int64(entry.length) - 2 * Int64(entry.processedPacketsState.bufferSize)
+        return max(before.byte, min(byte, lastStart))
+    }
+
+    /// Decides what to do with the first packets received after a jump in the search for a FLAC frame.
+    ///
+    /// - Returns: Whether to decode them: they are before the requested frame, and close enough.
+    private func acceptsFlacPackets(
+        entry: AudioEntry,
+        inInputData: UnsafeRawPointer,
+        inNumberBytes: UInt32,
+        inPacketDescriptions: UnsafeMutablePointer<AudioStreamPacketDescription>?
+    ) -> Bool {
+        guard var seek = flacSeek else { return true }
+        // the search goes on elsewhere: what the parser still holds is of no use
+        guard flacSeekNextByte == nil else { return false }
+        let format = entry.audioStreamFormat
+        // Nothing but whole frames may reach the decoder, so wait for one with a valid header.
+        let start = Int(inPacketDescriptions?.pointee.mStartOffset ?? 0)
+        guard start < Int(inNumberBytes),
+              let reached = FlacFrameHeader.firstSampleNumber(
+                  in: UnsafeRawBufferPointer(start: inInputData + start, count: Int(inNumberBytes) - start),
+                  nominalBlockSize: format.mFramesPerPacket).map(Int64.init)
+        else { return false }
+
+        let reach = Int64(FlacSeek.reachSeconds * format.mSampleRate)
+        var next: Int64?
+        if !(reached <= seek.target && seek.target - reached <= reach), seek.requests <= FlacSeek.maxGuesses {
+            seekIndex?.add(SeekIndex.Anchor(unit: reached, byte: seek.byte))
+            next = seek.requests == FlacSeek.maxGuesses
+                ? seekIndex?.anchorBefore(seek.target)?.byte
+                : seekIndex.flatMap { nextFlacSeekByte(for: seek.target, index: $0, entry: entry) }
+        }
+        guard let next, next != seek.byte else {
+            flacSeek = nil
+            // Read on to the target and drop what is before it. A frame past the target, with nowhere
+            // better to go, plays from where it is, and the position says so.
+            let resumed = max(reached, seek.target)
+            trimmer?.seek(toFrame: Int(resumed), decodingFrom: Int(reached))
+            entry.lock.withLock { entry.seekTime = Double(resumed) / format.mSampleRate }
+            return true
+        }
+        seek.requests += 1
+        seek.byte = next
+        flacSeek = seek
+        flacSeekNextByte = next
+        return false
+    }
+
+    /// Moves the source to the next place of the search, once the parser is done with the data it was given.
+    private func continueFlacSeek() {
+        guard let byte = flacSeekNextByte, let entry = playerContext.audioReadingEntry, let stream = audioFileStream else { return }
+        flacSeekNextByte = nil
+        // has the parser drop the part of a frame it holds
+        var flags = AudioFileStreamSeekFlags(rawValue: 0)
+        var ignored: Int64 = 0
+        let framesPerPacket = max(1, Int64(entry.audioStreamFormat.mFramesPerPacket))
+        AudioFileStreamSeek(stream, (flacSeek?.target ?? 0) / framesPerPacket, &ignored, &flags)
+        parserByteOffset = byte
+        entry.seek(at: Int(byte))
+    }
+
+    // MARK: Counted seek
+
+    /// Seeks a variable bitrate MP3 or ADTS stream by counting packets from the nearest known place
+    /// before the requested time, since their frames don't say where they are. The packets on the way
+    /// are read but not decoded, and playback resumes on the requested frame.
+    ///
+    /// - Returns: The byte offset to read from, or `nil` to use an estimated one.
+    private func seekByCountingPackets(entry: AudioEntry) -> Int64? {
+        let format = entry.audioStreamFormat
+        guard fileType == kAudioFileMP3Type || fileType == kAudioFileAAC_ADTSType, !hasConstantBitrate,
+              let plan = SeekPlan(time: entry.seekRequest.time, format: format,
+                                  primingFrames: entry.audioStreamState.gaplessInfo?.primingFrames ?? 0),
+              let before = seekIndex?.anchorBefore(plan.packet)
+        else { return nil }
+        if !entry.isLocalFile, let tag = tableReader.xing, let frames = tag.frames, frames > 0,
+           let offset = tag.byteOffset(atShare: Double(plan.packet) / Double(frames)) {
+            let estimate = Int64(entry.audioStreamState.dataOffset) + offset
+            if estimate - before.byte > Self.longestCountedWay { return estimate }
+        }
+        trimmer = trimmer ?? GaplessTrimmer(info: nil, sourceSampleRate: format.mSampleRate,
+                                            outputSampleRate: outputAudioFormat.mSampleRate)
+        trimmer?.seek(to: plan)
+        updateTailTrim(entry: entry)
+        firstPacketToDecode = plan.packet
+        nextPacket = before
+        return before.byte
+    }
+
+    /// Whether every packet has the same size, so that an estimated offset is right: the file says so, or
+    /// has no tag and its packets so far differ by no more than the padding byte.
+    private var hasConstantBitrate: Bool {
+        if let tag = tableReader.xing { return !tag.isVariable }
+        guard let sizes = packetSizes else { return false }
+        return sizes.upperBound - sizes.lowerBound <= 1
+    }
+
+    /// Counts the packets received, and notes a place now and then.
+    ///
+    /// - Returns: How many of them are before the first packet to decode.
+    private func countPackets(_ count: UInt32, _ descriptions: UnsafeMutablePointer<AudioStreamPacketDescription>?) -> UInt32 {
+        guard let descriptions, seekIndex != nil, var place = nextPacket else { return 0 }
+        var skipped: UInt32 = 0
+        for index in 0 ..< Int(count) {
+            let size = descriptions[index].mDataByteSize
+            seekIndex?.addParsed(place)
+            packetSizes = packetSizes.map { min($0.lowerBound, size) ... max($0.upperBound, size) } ?? size ... size
+            if place.unit < firstPacketToDecode { skipped += 1 }
+            place = SeekIndex.Anchor(unit: place.unit + 1, byte: place.byte + Int64(size))
+        }
+        nextPacket = place
+        return skipped
     }
 
     /// Picks how the padding at the end of the stream is left out, from its gapless info and whether
@@ -518,6 +725,7 @@ final class AudioFileStreamProcessor {
         entry.lock.lock(); defer { entry.lock.unlock() }
         entry.audioStreamState.dataPacketCount = Double(packetCount)
         resolveGaplessInfo(entry: entry, packetCount: packetCount)
+        createSeekIndex(entry: entry)
         let entryFormatID = entry.audioStreamFormat.mFormatID
         let isFLAC = entryFormatID == kAudioFormatFLAC
         if entryFormatID != kAudioFormatLinearPCM && !isFLAC {
@@ -695,6 +903,15 @@ final class AudioFileStreamProcessor {
         // reset discontinuity
         discontinuous = false
 
+        guard acceptsFlacPackets(
+            entry: entry,
+            inInputData: inInputData,
+            inNumberBytes: inNumberBytes,
+            inPacketDescriptions: inPacketDescriptions
+        ) else { return }
+        let skipped = countPackets(inNumberPackets, inPacketDescriptions)
+        guard skipped < inNumberPackets || inNumberPackets == 0 else { return }
+
         if correctSeekTimeFromNextFlacFrame {
             correctSeekTimeFromFlacFrame(
                 entry: entry,
@@ -706,8 +923,8 @@ final class AudioFileStreamProcessor {
 
         var convertInfo = AudioConvertInfo(
             done: false,
-            numberOfPackets: inNumberPackets,
-            packDescription: inPacketDescriptions
+            numberOfPackets: inNumberPackets - skipped,
+            packDescription: inPacketDescriptions.map { $0 + Int(skipped) }
         )
         convertInfo.audioBuffer.mData = UnsafeMutableRawPointer(mutating: inInputData)
         convertInfo.audioBuffer.mDataByteSize = inNumberBytes

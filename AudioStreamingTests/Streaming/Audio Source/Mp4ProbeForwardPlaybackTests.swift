@@ -24,6 +24,7 @@ final class Mp4ProbeForwardPlaybackTests: XCTestCase {
         recorder.onFinish = { finished.fulfill() }
 
         let player = AudioPlayer()
+        player.volume = 0
         player.delegate = recorder
         // AudioPlayer.init creates its output unit asynchronously
         RunLoop.main.run(until: Date().addingTimeInterval(1))
