@@ -57,6 +57,20 @@ final class NetworkSessionDelegate: NSObject, URLSessionDataDelegate {
         completionHandler(.allow)
     }
 
+    /// A redirect takes the server's own headers only to the same server: see `RedirectHeaders`.
+    func urlSession(_: URLSession,
+                    task: URLSessionTask,
+                    willPerformHTTPRedirection _: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void)
+    {
+        guard let previous = task.currentRequest ?? task.originalRequest else {
+            completionHandler(request)
+            return
+        }
+        completionHandler(RedirectHeaders.request(for: request, after: previous))
+    }
+
     func urlSession(_: URLSession,
                     didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void)
